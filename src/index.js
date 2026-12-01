@@ -173,7 +173,9 @@ function reconnect(session, code) {
   const tag = multi ? `[${number}] ` : ''
   const n = (attempts.get(number) ?? 0) + 1
   attempts.set(number, n)
-  const delay = Math.min(3000 * 2 ** Math.min(n - 1, 5), 60_000)
+  let delay = Math.min(3000 * 2 ** Math.min(n - 1, 5), 60_000)
+  // Repeated 405s are not fixed by trying faster; hammering WhatsApp only gets this server rate limited.
+  if (code === 405 && n >= 3) delay = 300_000
   console.log(`${tag}Connection closed (${code ?? 'unknown'}), reconnecting in ${Math.round(delay / 1000)}s (attempt ${n})...`)
   setTimeout(() => {
     connect(session).catch((e) => { console.error(`${tag}Reconnect error:`, e?.message ?? e); reconnect(session, 'error') })

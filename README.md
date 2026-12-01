@@ -84,3 +84,7 @@ Flags: `owner: true`, `group: true`, `admin: true` (group admins only), `botAdmi
 - `.play` uses YouTube, which often blocks cloud hosts (Render, Railway); it may work only from a home or VPS IP. `.tiktok` and the AI commands rely on free third-party services that can change or go down.
 - Video stickers need `ffmpeg` installed on the host; image stickers do not.
 - This starter was syntax-checked and the session encoding was tested, but it has not been run against live WhatsApp from here. Do a test pairing on your own number after deploying.
+
+## Status 405 ("Connection closed (405)")
+
+WhatsApp is refusing the WhatsApp Web version the bot announces. The bot reads the live number from WhatsApp and remembers the last good one. If your host is rate limited (the log shows `HTTP 429`), set it by hand: open `https://web.whatsapp.com/sw.js` in your own browser, find `client_revision`, and set `WA_VERSION=2,3000,<number>` on the bot (and the pairing site). Redo this if 405 comes back weeks later.

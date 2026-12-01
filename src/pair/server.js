@@ -21,6 +21,7 @@ const logger = pino({ level: 'silent' })
 const PAGE = new URL('../../public/index.html', import.meta.url)
 const FILES = {
   '/song': [new URL('../../public/song.mp3', import.meta.url), 'audio/mpeg'],
+  '/welcome.wav': [new URL('../../public/welcome.wav', import.meta.url), 'audio/wav'],
   '/assets/menu.jpg': [new URL('../../assets/menu.jpg', import.meta.url), 'image/jpeg']
 }
 
