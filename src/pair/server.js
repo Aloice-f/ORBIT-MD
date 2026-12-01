@@ -14,6 +14,8 @@ import makeWASocket, {
 } from '@whiskeysockets/baileys'
 import { config } from '../config.js'
 import { encodeSessionDir } from '../session.js'
+import * as kv from '../kv.js'
+import { getWaVersion, markStale } from '../waversion.js'
 
 const logger = pino({ level: 'silent' })
 const PAGE = new URL('../../public/index.html', import.meta.url)
@@ -68,13 +70,13 @@ function end(job, patch) {
 }
 
 /** Open a temporary WhatsApp connection and resolve as soon as WhatsApp has issued the pairing code. */
-async function startPairing(number) {
+async function startPairing(number, origin = '') {
   const job = { id: crypto.randomBytes(12).toString('hex'), status: 'starting', code: null, sessionId: null, error: null, done: false }
   job.dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pair-'))
   jobs.set(job.id, job)
   job.timeout = setTimeout(() => end(job, { status: 'expired', error: 'The code expired. Request a new one.' }), LIFETIME)
 
-  const { version } = await fetchLatestBaileysVersion().catch(() => ({}))
+  const version = await getWaVersion()
   let gotCode
   const codeReady = new Promise((resolve, reject) => (gotCode = { resolve, reject }))
 
@@ -102,6 +104,7 @@ async function startPairing(number) {
           job.status = 'waiting'
           gotCode.resolve()
         } catch (e) {
+          console.error('[pair] requestPairingCode failed:', e?.message ?? e)
           gotCode.reject(e)
           end(job, { status: 'error', error: 'WhatsApp refused the request. Check the number and try again.' })
         }
@@ -113,7 +116,8 @@ async function startPairing(number) {
           // Let the encryption keys finish writing to disk, then bundle them with the creds.
           // Without the keys the bot connects but cannot decrypt any message.
           await new Promise((r) => setTimeout(r, 3000))
-          const sessionId = encodeSessionDir(job.dir)
+          const sessionId = encodeSessionDir(job.dir, kv.enabled ? origin : '')
+          await kv.register(sessionId).catch((e) => console.error('Could not register backup for this number:', e.message))
           job.status = 'linked'
           job.sessionId = sessionId
           // Also drop it in the user's own WhatsApp chat, so it is not lost if the tab closes.
@@ -133,7 +137,9 @@ async function startPairing(number) {
         const status = lastDisconnect?.error?.output?.statusCode
         // WhatsApp always restarts the connection once right after a successful link.
         if (status === DisconnectReason.restartRequired) return connect()
-        if (!job.code) gotCode.reject(new Error('closed'))
+        if (status === 405) markStale()
+        console.error(`[pair] WhatsApp closed the connection (code ${status ?? 'none'}): ${lastDisconnect?.error?.message ?? ''}`)
+        if (!job.code) gotCode.reject(new Error(`closed:${status ?? 'none'}`))
         end(job, { status: 'error', error: 'The connection to WhatsApp closed. Try again.' })
       }
     })
@@ -180,6 +186,8 @@ http
 
     if (url === '/health') return send(res, 200, { ok: true, uptime: Math.floor(process.uptime()), active: [...jobs.values()].filter((j) => !j.done).length })
 
+    if (url.startsWith('/api/kv/') && (await kv.route(req, res, url, ip))) return
+
     if (req.method === 'GET' && FILES[url]) return sendFile(req, res, FILES[url])
 
     if (req.method === 'GET' && (url === '/' || url === '/index.html')) {
@@ -201,10 +209,21 @@ http
         if ([...jobs.values()].filter((j) => !j.done).length >= config.maxPairings) {
           return send(res, 503, { error: 'The pairing service is busy. Try again in a minute.' })
         }
-        const job = await startPairing(number)
+        // Public address of this site, written into the session ID so bots find the backup service by themselves.
+        const host = String(req.headers['x-forwarded-host'] ?? req.headers.host ?? '').split(',')[0].trim()
+        const origin = (config.pairSite || (host && !/^(localhost|127\.)/.test(host) ? `https://${host}` : '')).replace(/\/$/, '')
+        const job = await startPairing(number, origin)
         return send(res, 200, { id: job.id, code: fmt(job.code), expiresIn: 120 })
       } catch (e) {
-        return send(res, 502, { error: 'Could not get a code from WhatsApp. Try again.' })
+        const why = String(e?.message ?? e)
+        console.error('[pair] could not get a code:', why)
+        const hint =
+          /closed:405|405/.test(why) ? 'WhatsApp refused this server (outdated library or blocked server address).'
+          : /closed:429|429|rate/.test(why) ? 'WhatsApp says too many attempts. Wait 15 minutes and try again.'
+          : /timeout/.test(why) ? 'WhatsApp did not answer in time.'
+          : /closed|Connection Closed/.test(why) ? 'The connection to WhatsApp dropped.'
+          : ''
+        return send(res, 502, { error: `Could not get a code from WhatsApp. Try again.${hint ? ' (' + hint + ')' : ''}` })
       }
     }
 

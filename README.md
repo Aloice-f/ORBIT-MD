@@ -52,15 +52,18 @@ The menu picture is `assets/menu.jpg` (replace it with your own, or set `MENU_IM
 
 Anti-link and the admin commands need the bot to be a group admin. Admins and owners are never punished by anti-link. Statuses only arrive while the bot is connected, so `.statuslist` and `.getstatus` cover what it saw in the last 24 hours.
 
-## Keeping settings and keys after restarts (optional)
+## Login backup (automatic, no setup for users)
 
-Without this, settings live in `data/settings.json` and the login in `auth/`. That is fine on a VPS or any host with a persistent disk, but hosts like Render's free plan wipe the disk on every restart. To survive that, use your own Supabase project:
+Hosts that wipe the disk on restart lose the login keys, and messages then fail to decrypt. The pairing site prevents this for everyone:
 
-1. Create a free project at supabase.com and run `supabase/schema.sql` in its SQL Editor.
-2. Set `SUPABASE_URL` and `SUPABASE_SERVICE_KEY` (the service_role key, kept secret) on the bot.
-3. That is all. Settings are saved a few seconds after each change, the login keys about 20 seconds after they change, and both are saved again when the host stops the bot. On the next start the saved copy wins over the pasted `SESSION_ID`.
+**Site owner (once):** create a Supabase project, run `supabase/schema.sql`, then set `SUPABASE_URL`, `SUPABASE_SERVICE_KEY` (service_role) and `PAIR_SITE_URL` (the site's public https address) on the **pairing site only**.
 
-If you log out from the phone, the saved login is deleted so a dead copy is never restored. Pair again for a new `SESSION_ID`.
+**Users:** nothing. They pair, copy the `SESSION_ID`, set `SESSION_ID` and `OWNER_NUMBER`, and deploy. The pairing site writes its own address into the SESSION_ID, so the bot backs up through it automatically. Set `BACKUP_URL=off` on a bot to disable it.
+
+- Backups are encrypted on the bot with a key derived from the person's own session. The site and Supabase only store ciphertext.
+- A number can only be backed up by the bot holding that session. The site stores a hash of a token derived from the login.
+- Session IDs created before this change have no address inside and must be paired again.
+- One number per bot. Backups run every 5 minutes and on shutdown.
 
 ## Adding commands
 

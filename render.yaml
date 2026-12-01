@@ -15,6 +15,13 @@ services:
         value: 20
       - key: MAX_PAIRINGS
         value: 10
+      # Backup service (only the pairing site holds these; bots find it through their SESSION_ID)
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_KEY
+        sync: false
+      - key: PAIR_SITE_URL
+        sync: false
 
   # ---------------------------------------------------------------
   # 2) The WhatsApp bot  (npm start)
@@ -62,8 +69,4 @@ services:
       # - key: MENU_IMAGE_URL
       #   sync: false
       # - key: YT_COOKIES
-      #   sync: false
-      # - key: SUPABASE_URL
-      #   sync: false
-      # - key: SUPABASE_SERVICE_KEY
       #   sync: false

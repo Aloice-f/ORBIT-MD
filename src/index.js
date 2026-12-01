@@ -18,6 +18,7 @@ import { guard, onParticipants } from './protection.js'
 import { onStatus } from './status.js'
 import { remember, onRevoke } from './antidelete.js'
 import { textOf, putMeta, peekMeta } from './utils.js'
+import { getWaVersion, markStale } from './waversion.js'
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'error' })
 const log = (what) => (e) => console.error(`${what} error:`, e?.message ?? e)
@@ -36,13 +37,15 @@ for (const s of sessions) s.dir = multi ? `${config.authDir}_${s.number}` : conf
 
 if (!multi) {
   // Supabase backup (optional) is only used for a single number.
-  await persist.restore(sessions[0].number)
+  await persist.restore(sessions[0].number, sessions[0].raw)
   persist.start()
 } else {
   console.log(`Running ${sessions.length} numbers in one bot: ${sessions.map((s) => s.number).join(', ')}`)
   console.log('Note: every number uses memory (roughly 80-120 MB each). If the server restarts on its own, use a plan with more RAM or split the numbers across servers.')
 }
 for (const s of sessions) {
+  const hadLocal = fs.existsSync(`${s.dir}/creds.json`)
+  console.log(`[${s.number}] ${hadLocal ? 'Using saved login keys from ' + s.dir : 'Starting from the pasted SESSION_ID.'}`)
   if (!restoreSession(s.raw, s.dir)) { console.error(`Could not load the session for ${s.number}.`); process.exit(1) }
 }
 console.log(`Sessions ready. Prefix "${prefix()}", mode "${botState.mode}". Connecting...`)
@@ -51,18 +54,34 @@ console.log(`Sessions ready. Prefix "${prefix()}", mode "${botState.mode}". Conn
 if (process.env.PORT) http.createServer((_, res) => res.end('ok')).listen(config.port)
 
 // Hosts send SIGTERM before restarting: save keys and settings first.
-process.on('SIGTERM', async () => { await persist.flush(); process.exit(0) })
+const socks = new Map() // number -> current socket
+const shutdown = async () => {
+  for (const s of socks.values()) { try { s.ev.removeAllListeners(); s.end(undefined) } catch {} }
+  await persist.flush().catch(() => {})
+  process.exit(0)
+}
+process.on('SIGTERM', shutdown)
+process.on('SIGINT', shutdown)
 process.on('unhandledRejection', log('Unhandled rejection'))
+// A stray error inside a library callback must not kill the bot after days of uptime.
+process.on('uncaughtException', log('Uncaught exception'))
 
 const active = new Set(sessions.map((s) => s.number))
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 let waVersion
+const retryCounter = new Map() // WhatsApp message retry counts (stops endless decrypt-retry loops)
+const retryCache = { get: (k) => retryCounter.get(k), set: (k, v) => { retryCounter.set(k, v); if (retryCounter.size > 5000) retryCounter.delete(retryCounter.keys().next().value) }, del: (k) => retryCounter.delete(k), flushAll: () => retryCounter.clear() }
+const lastOpen = new Map() // number -> time of last successful connection
+const attempts = new Map() // number -> consecutive failed reconnects
 
 async function connect(session) {
   const { number, dir } = session
   const tag = multi ? `[${number}] ` : ''
+  // Never leave an old socket alive: a leftover one keeps receiving messages and every command runs twice.
+  const old = socks.get(number)
+  if (old) { try { old.ev.removeAllListeners(); old.end(undefined) } catch {} }
   const { state, saveCreds } = await useMultiFileAuthState(dir)
-  waVersion ??= (await fetchLatestBaileysVersion().catch(() => ({}))).version
+  waVersion = await getWaVersion()
   const sock = makeWASocket({
     version: waVersion,
     logger,
@@ -73,9 +92,15 @@ async function connect(session) {
     syncFullHistory: false,
     shouldSyncHistoryMessage: () => false,
     cachedGroupMetadata: async (jid) => peekMeta(jid),
+    // Needed so WhatsApp's "please resend" requests for messages that failed to decrypt can be answered.
+    getMessage: async () => undefined,
+    msgRetryCounterCache: retryCache,
+    keepAliveIntervalMs: 25_000,
+    retryRequestDelayMs: 500,
     auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, logger) }
   })
 
+  socks.set(number, sock)
   sock.ev.on('creds.update', async () => { await saveCreds(); if (!multi) persist.backupAuthSoon() })
   sock.ev.on('call', async (calls) => {
     if (!store.get('anticall')) return
@@ -110,6 +135,8 @@ async function connect(session) {
   let announced = false
   sock.ev.on('connection.update', ({ connection, lastDisconnect }) => {
     if (connection === 'open') {
+      attempts.set(number, 0)
+      lastOpen.set(number, Date.now())
       console.log(`${tag}${botName()} connected as ${sock.user.id.split(':')[0]}`)
       sock.groupFetchAllParticipating().then((all) => Object.values(all).forEach((g) => putMeta(g.id, g))).catch(() => {}) // fill the group cache in the background
       if (!announced) {
@@ -133,10 +160,39 @@ async function connect(session) {
       return stop('This session was logged out from the phone. Pair again and replace its ID.')
     }
     if (code === DisconnectReason.connectionReplaced) return stop('The same session is connected somewhere else. Run it in one place only.')
-    console.log(`${tag}Connection closed (${code ?? 'unknown'}), reconnecting...`)
-    setTimeout(() => connect(session).catch(log(`${tag}Reconnect`)), 3000)
+    if (code === 405) markStale() // WhatsApp thinks our version is too old: read a fresh one on the next try
+    if (sock !== socks.get(number)) return // an old socket closing must not start a second connection
+    reconnect(session, code)
   })
 }
+
+// Reconnect with growing delays, and keep trying even if a single attempt throws.
+// (Before: one failed attempt ended the retries for good, so the bot looked alive but never answered again.)
+function reconnect(session, code) {
+  const { number } = session
+  const tag = multi ? `[${number}] ` : ''
+  const n = (attempts.get(number) ?? 0) + 1
+  attempts.set(number, n)
+  const delay = Math.min(3000 * 2 ** Math.min(n - 1, 5), 60_000)
+  console.log(`${tag}Connection closed (${code ?? 'unknown'}), reconnecting in ${Math.round(delay / 1000)}s (attempt ${n})...`)
+  setTimeout(() => {
+    connect(session).catch((e) => { console.error(`${tag}Reconnect error:`, e?.message ?? e); reconnect(session, 'error') })
+  }, delay)
+}
+
+// Watchdog: if a number has been offline for 10 minutes, exit so the host starts a clean process.
+setInterval(() => {
+  for (const s of sessions) {
+    if (!active.has(s.number)) continue
+    const sock = socks.get(s.number)
+    const open = sock?.ws?.isOpen
+    if (open) lastOpen.set(s.number, Date.now())
+    else if (Date.now() - (lastOpen.get(s.number) ?? Date.now()) > 600_000) {
+      console.error(`[${s.number}] Offline for 10 minutes. Exiting so the host restarts the bot.`)
+      process.exit(1)
+    }
+  }
+}, 60_000).unref()
 
 for (const s of sessions) {
   await connect(s).catch((e) => {

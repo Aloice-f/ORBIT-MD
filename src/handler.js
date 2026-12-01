@@ -13,11 +13,11 @@ const BOOT = Date.now() / 1000
 const HANDLED_FILE = path.join(process.env.DATA_DIR || 'data', 'handled.json')
 const handled = new Map()
 try {
-  for (const [id, t] of Object.entries(JSON.parse(fs.readFileSync(HANDLED_FILE, 'utf8')))) if (Date.now() - t < 900_000) handled.set(id, t)
+  for (const [id, t] of Object.entries(JSON.parse(fs.readFileSync(HANDLED_FILE, 'utf8')))) if (Date.now() - t < 3_600_000) handled.set(id, t)
 } catch {}
 function alreadyHandled(msg) {
   const now = Date.now()
-  for (const [id, t] of handled) if (now - t > 900_000) handled.delete(id)
+  for (const [id, t] of handled) if (now - t > 3_600_000) handled.delete(id)
   const id = `${msg.key.remoteJid}|${msg.key.id}`
   if (handled.has(id)) return true
   handled.set(id, now)
@@ -32,7 +32,9 @@ export async function handle(sock, msg) {
   if (!msg.message || msg.key.remoteJid === 'status@broadcast') return
   const text = textOf(msg).trim()
   if (!text.startsWith(prefix())) return
-  if (Number(msg.messageTimestamp || 0) < BOOT - 15) return // sent before the bot started: already answered, or too old to matter
+  const ts = Number(msg.messageTimestamp || 0)
+  if (ts < BOOT - 15) return // sent before the bot started: already answered, or too old to matter
+  if (Date.now() / 1000 - ts > 120) return // redelivered backlog after a reconnect: never re-run old commands
   if (alreadyHandled(msg)) return
 
   const [name, ...args] = text.slice(prefix().length).trim().split(/\s+/)

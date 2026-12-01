@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import zlib from 'node:zlib'
+import crypto from 'node:crypto'
 import { config } from './config.js'
 
 export const SESSION_PREFIX = 'ORBIT~'
@@ -12,14 +13,14 @@ export const SESSION_PREFIX = 'ORBIT~'
 const KEEP = /^(creds|pre-key-\d+|app-state-sync-key-[\w.=-]+|app-state-sync-version-[\w.=-]+|lid-mapping-[\w.=-]+)\.json$/
 
 /** Every file in an auth folder (creds.json plus the encryption keys WhatsApp already knows about) -> "ORBIT~...". */
-export function encodeSessionDir(dir) {
+export function encodeSessionDir(dir, backup = '') {
   const files = {}
   for (const name of fs.readdirSync(dir)) {
     const file = path.join(dir, name)
     if (KEEP.test(name) && fs.statSync(file).isFile()) files[name] = fs.readFileSync(file, 'utf8')
   }
   if (!files['creds.json']) throw new Error('creds.json missing')
-  return SESSION_PREFIX + zlib.gzipSync(JSON.stringify({ v: 2, files })).toString('base64url')
+  return SESSION_PREFIX + zlib.gzipSync(JSON.stringify({ v: 2, files, ...(backup ? { backup } : {}) })).toString('base64url')
 }
 
 /** Old style: just creds.json text -> "ORBIT~...". Kept so older code keeps working. */
@@ -94,4 +95,25 @@ export function restoreSession(raw = readRaw(), dir = config.authDir) {
     fs.writeFileSync(path.join(dir, name), text)
   }
   return true
+}
+
+/**
+ * Secrets derived from the login itself, so nobody has to configure anything:
+ *  token  - proves to the backup service that this bot owns the number (the service only stores its hash)
+ *  encKey - encrypts backups before they leave the bot, so the backup service can never read the keys
+ */
+export function backupSecrets(credsJson) {
+  const seed = JSON.parse(credsJson).advSecretKey
+  if (!seed) throw new Error('creds has no advSecretKey')
+  const d = (label) => crypto.createHmac('sha256', String(seed)).update(label).digest()
+  return { token: d('orbit-backup-token').toString('hex'), encKey: d('orbit-backup-enc') }
+}
+
+/** The backup service address the pairing site put inside this session ID ('' if none). Only https is accepted. */
+export function backupUrlOf(id) {
+  try {
+    const m = String(id).replace(/\s+/g, '').match(/ORBIT~([A-Za-z0-9_-]+)/)
+    const url = JSON.parse(zlib.gunzipSync(Buffer.from(m[1], 'base64url')).toString()).backup
+    return /^https:\/\/[^\s/]+(\/[^\s]*)?$/.test(url || '') ? url.replace(/\/$/, '') : ''
+  } catch { return '' }
 }
