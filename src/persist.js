@@ -34,7 +34,9 @@ const remoteHeaders = () => ({ Authorization: `Bearer ${secrets.token}`, 'Conten
 const headers = { apikey: KEY, Authorization: `Bearer ${KEY}`, 'Content-Type': 'application/json' }
 const table = `${BASE}/rest/v1/orbit_kv`
 let botId = null
+let sidNow = '' // fingerprint of the SESSION_ID this bot started with
 const timers = {}
+const fingerprint = (raw) => crypto.createHash('sha256').update(String(raw || '')).digest('hex').slice(0, 16)
 
 const rowUrl = (key) => `${table}?id=eq.${encodeURIComponent(botId)}&key=eq.${key}`
 
@@ -68,18 +70,28 @@ async function write(key, value) {
 export function packAuth(dir = config.authDir) {
   const files = {}
   for (const f of fs.readdirSync(dir)) files[f] = fs.readFileSync(path.join(dir, f), 'utf8')
+  if (sidNow) files.__sid = sidNow
   return zlib.gzipSync(JSON.stringify(files)).toString('base64')
 }
 
 export function unpackAuth(b64, dir = config.authDir) {
   const files = JSON.parse(zlib.gunzipSync(Buffer.from(b64, 'base64')).toString())
   fs.mkdirSync(dir, { recursive: true })
-  for (const [f, text] of Object.entries(files)) fs.writeFileSync(path.join(dir, path.basename(f)), text)
+  for (const [f, text] of Object.entries(files)) if (f !== '__sid') fs.writeFileSync(path.join(dir, path.basename(f)), text)
+}
+
+/** False when the backup was made for a different (older) SESSION_ID, e.g. after pairing again. Old backups without a fingerprint are accepted. */
+function backupIsFor(b64) {
+  try {
+    const sid = JSON.parse(zlib.gunzipSync(Buffer.from(b64, 'base64')).toString()).__sid
+    return !sid || !sidNow || sid === sidNow
+  } catch { return false }
 }
 
 /** Call before the bot connects. Newer keys from Supabase win over the pasted SESSION_ID. */
 export async function restore(id, raw) {
   botId = id
+  sidNow = fingerprint(raw)
   if (!direct) {
     const env = (process.env.BACKUP_URL || '').trim()
     REMOTE = env.toLowerCase() === 'off' ? '' : env.replace(/\/$/, '') || backupUrlOf(raw)
@@ -93,7 +105,8 @@ export async function restore(id, raw) {
   try {
     if (!fs.existsSync(path.join(config.authDir, 'creds.json'))) {
       const auth = await read('auth')
-      if (auth) { unpackAuth(auth); console.log('Restored login from Supabase') }
+      if (auth && backupIsFor(auth)) { unpackAuth(auth); console.log('Restored login from Supabase') }
+      else if (auth) console.log('SESSION_ID is newer than the saved backup (you paired again), so the pasted ID is used and the old backup will be replaced.')
     }
     const s = await read('settings')
     if (s) store.replace(JSON.parse(s))

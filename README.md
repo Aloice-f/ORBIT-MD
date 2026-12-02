@@ -88,3 +88,21 @@ Flags: `owner: true`, `group: true`, `admin: true` (group admins only), `botAdmi
 ## Status 405 ("Connection closed (405)")
 
 WhatsApp is refusing the WhatsApp Web version the bot announces. The bot reads the live number from WhatsApp and remembers the last good one. If your host is rate limited (the log shows `HTTP 429`), set it by hand: open `https://web.whatsapp.com/sw.js` in your own browser, find `client_revision`, and set `WA_VERSION=2,3000,<number>` on the bot (and the pairing site). Redo this if 405 comes back weeks later.
+
+
+## Free hosting without losing your login (Render web service)
+
+A free Render web service sleeps after ~15 minutes without visitors and wipes its disk on every restart.
+Two things make the bot survive that:
+
+1. **Keep-alive (automatic).** On Render the bot visits its own address every 10 minutes so it is not put to sleep.
+   Set `KEEP_ALIVE=off` to disable it. A free uptime monitor pinging your URL every 5 minutes works too.
+2. **Login backup in your own free Supabase project.**
+   - Create a project at supabase.com, open SQL Editor, and run `supabase/schema.sql`.
+   - In Project settings > API copy the **Project URL** and the **service_role** key.
+   - On the bot service, set `SUPABASE_URL` and `SUPABASE_SERVICE_KEY`. Keep the key secret: never commit it.
+   - After the first start the bot saves its keys there (every 5 minutes and on shutdown) and restores them on the next start.
+   - If you pair again and paste a new `SESSION_ID`, the bot notices and replaces the old backup.
+
+Other useful settings: `ANNOUNCE=off` (no "is online" message to yourself on each restart) and `NODE_VERSION=20`.
+Run the same `SESSION_ID` in **one place only**; two copies keep kicking each other off WhatsApp.

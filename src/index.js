@@ -53,6 +53,14 @@ console.log(`Sessions ready. Prefix "${prefix()}", mode "${botState.mode}". Conn
 // Some hosts (Render, Koyeb...) need something listening on $PORT. Panels simply ignore it.
 if (process.env.PORT) http.createServer((_, res) => res.end('ok')).listen(config.port)
 
+// Free web hosts (Render) put an app to sleep after ~15 minutes without visitors, and a sleeping bot cannot answer WhatsApp.
+// Visiting our own public address now and then counts as a visit. Set KEEP_ALIVE=off to turn this off.
+const selfUrl = (process.env.KEEP_ALIVE_URL || process.env.RENDER_EXTERNAL_URL || '').replace(/\/$/, '')
+if (process.env.PORT && selfUrl && (process.env.KEEP_ALIVE || 'on').toLowerCase() !== 'off') {
+  setInterval(() => fetch(selfUrl, { signal: AbortSignal.timeout(15_000) }).catch(() => {}), 600_000).unref()
+  console.log(`Keep-alive: visiting ${selfUrl} every 10 minutes so the host does not put the bot to sleep.`)
+}
+
 // Hosts send SIGTERM before restarting: save keys and settings first.
 const socks = new Map() // number -> current socket
 const shutdown = async () => {
@@ -141,9 +149,12 @@ async function connect(session) {
       sock.groupFetchAllParticipating().then((all) => Object.values(all).forEach((g) => putMeta(g.id, g))).catch(() => {}) // fill the group cache in the background
       if (!announced) {
         announced = true
-        sock
-          .sendMessage(jidNormalizedUser(sock.user.id), { text: `✅ ${botName()} is online.\nSend ${prefix()}menu to see commands.` })
-          .catch(() => {})
+        // ANNOUNCE=off stops the "is online" message to yourself on every restart.
+        if ((process.env.ANNOUNCE || 'on').toLowerCase() !== 'off') {
+          sock
+            .sendMessage(jidNormalizedUser(sock.user.id), { text: `✅ ${botName()} is online.\nSend ${prefix()}menu to see commands.` })
+            .catch(() => {})
+        }
       }
     }
     if (connection !== 'close') return
