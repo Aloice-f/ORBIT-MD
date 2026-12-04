@@ -27,39 +27,62 @@ async function fromWhatsApp() {
   return [2, 3000, Number(m[1])]
 }
 
+// BWM-MD's way: ask Baileys for its published version (a small file on GitHub, so hosts are not rate limited
+// the way they are by web.whatsapp.com). isLatest is false when the lookup failed and Baileys fell back to its
+// built-in number, in which case we do not trust it here and try the other sources first.
+async function fromBaileys() {
+  const lib = await import('@whiskeysockets/baileys')
+  const r = await lib.fetchLatestBaileysVersion()
+  if (!valid(r?.version)) throw new Error('no version returned')
+  if (!r.isLatest) throw new Error(r.error?.message || 'Baileys could not reach its version list')
+  return r.version
+}
+
 const HINT =
   'To fix this by hand: open https://web.whatsapp.com/sw.js in your own browser, search the page for "client_revision" and copy the number after it. ' +
   'Then set the variable WA_VERSION=2,3000,<that number> on this host and restart.'
+
+let stale = false // set when WhatsApp answered 405 to the number we announced
 
 /** The WhatsApp Web version to announce, or undefined to let Baileys use its own. */
 export async function getWaVersion() {
   const env = (process.env.WA_VERSION || '').split(/[,.\s]+/).filter(Boolean).map(Number)
   if (valid(env)) return env
-  if (cached && Date.now() - at < TTL) return cached
+  if (cached && !stale && Date.now() - at < TTL) return cached
 
-  // 1. Ask WhatsApp directly (at most every 5 minutes, every 30 after a 429).
-  if (Date.now() >= nextLive) {
+  // Normally Baileys' own list first (the way BWM-MD does it; no rate limits on Render and similar hosts), then WhatsApp.
+  // After a 405 the Baileys number is the suspect, so WhatsApp is asked first and the order flips.
+  const sources = [
+    ['Baileys', fromBaileys, null],
+    ['live from WhatsApp', fromWhatsApp, 'live']
+  ]
+  if (stale) sources.reverse()
+  for (const [label, fn, kind] of sources) {
+    if (kind === 'live' && Date.now() < nextLive) continue // asked recently: do not hammer WhatsApp
     try {
-      const v = await fromWhatsApp()
-      cached = v; at = Date.now(); hinted = false; save(v)
-      console.log(`WhatsApp version ${v.join('.')} (live from WhatsApp)`)
+      const v = await fn()
+      if (stale && cached && v.join() === cached.join() && label === 'Baileys') continue // same number that just got a 405
+      cached = v; at = Date.now(); stale = false; hinted = false; save(v)
+      console.log(`WhatsApp version ${v.join('.')} (${label})`)
       return v
     } catch (e) {
-      const limited = /429/.test(String(e?.message))
-      nextLive = Date.now() + (limited ? 30 : 5) * 60_000
-      console.error(`Live WhatsApp version lookup failed (${e?.message}). Not asking again for ${limited ? 30 : 5} minutes.`)
+      if (kind === 'live') {
+        const limited = /429/.test(String(e?.message))
+        nextLive = Date.now() + (limited ? 30 : 5) * 60_000
+        console.error(`Live WhatsApp version lookup failed (${e?.message}). Not asking again for ${limited ? 30 : 5} minutes.`)
+      } else console.error(`Baileys version list unavailable (${e?.message ?? e}).`)
     }
   }
 
-  // 2. The last number that worked (kept on disk across restarts).
+  // The last number that worked (kept on disk across restarts).
   if (cached) { console.log(`WhatsApp version ${cached.join('.')} (last saved)`); return cached }
 
-  // 3. Baileys' own list. It can be stale and WhatsApp may answer 405 to it.
+  // Baileys' built-in number. It can be stale and WhatsApp may answer 405 to it.
   const lib = await import('@whiskeysockets/baileys').catch(() => ({}))
   try {
     const r = await lib.fetchLatestBaileysVersion?.()
     if (valid(r?.version)) {
-      console.error(`Using Baileys' own version list (${r.version.join('.')}), which can be out of date.`)
+      console.error(`Using Baileys' built-in version (${r.version.join('.')}), which can be out of date.`)
       if (!hinted) { hinted = true; console.error(HINT) }
       return r.version
     }
@@ -68,5 +91,5 @@ export async function getWaVersion() {
   return undefined
 }
 
-/** Call when WhatsApp answers 405: let the next attempt read a fresh number (still rate limited by the rules above). */
-export const markStale = () => { at = 0 }
+/** Call when WhatsApp answers 405: the next attempt asks WhatsApp first and refuses to reuse the number that just failed. */
+export const markStale = () => { stale = true }
