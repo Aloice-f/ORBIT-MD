@@ -2,7 +2,6 @@ import http from 'node:http'
 import fs from 'node:fs'
 import pino from 'pino'
 import makeWASocket, {
-  Browsers,
   DisconnectReason,
   fetchLatestBaileysVersion,
   jidNormalizedUser,
@@ -93,7 +92,7 @@ async function connect(session) {
   const sock = makeWASocket({
     version: waVersion,
     logger,
-    browser: Browsers.ubuntu('Chrome'),
+    browser: ['Orbit-MD', 'safari', '3.3'], // same style as BWM-MD (only the label shown under Linked devices)
     printQRInTerminal: false,
     markOnlineOnConnect: false,
     // Speed: skip downloading old chat history at login, and answer group lookups from our own cache.
